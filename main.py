@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import urllib.parse
 import edge_tts
@@ -33,7 +34,6 @@ def get_llm_client_and_model() -> tuple[OpenAI, str]:
         api_key=api_key,
         base_url="https://api.groq.com/openai/v1",
     )
-    # Dynamically pick an active chat model from your Groq account
     models = [
         m.id
         for m in client.models.list().data
@@ -102,18 +102,48 @@ def get_audio_duration(mp3_path: str) -> float:
     return float(out)
 
 
+def sanitize_prompt(text: str) -> str:
+    cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)
+    cleaned = re.sub(r"[\[\]\(\)]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:400]
+
+
 def download_images(prompts: list[str]) -> list[str]:
     paths = []
     for idx, p in enumerate(prompts):
+        clean_p = sanitize_prompt(p)
         encoded = urllib.parse.quote(
-            f"{p}, vertical 9:16, cinematic lighting, high detail, photorealistic"
+            f"{clean_p}, vertical 9:16, cinematic lighting, high detail, photorealistic"
         )
-        url = f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}?width=1080&height=1920&nologo=true&seed={idx + 100}"
-        r = requests.get(url, timeout=90)
-        r.raise_for_status()
+        url = (
+            f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}"
+            f"?width=1080&height=1920&nologo=true&seed={idx + 100}"
+        )
         path = f"scene_{idx}.jpg"
-        with open(path, "wb") as f:
-            f.write(r.content)
+        try:
+            r = requests.get(url, timeout=90)
+            r.raise_for_status()
+            if len(r.content) < 2000:
+                raise ValueError("Downloaded image too small")
+            with open(path, "wb") as f:
+                f.write(r.content)
+        except Exception as exc:
+            print(f"Image {idx} fallback ({exc}), generating solid frame...")
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x111827:s=1080x1920:d=1",
+                    "-frames:v",
+                    "1",
+                    path,
+                ],
+                check=True,
+            )
         paths.append(path)
     return paths
 
