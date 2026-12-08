@@ -1,0 +1,42 @@
+name: 24/7 AI Video Generator (No Google Cloud)
+
+on:
+  schedule:
+    - cron: "0 */6 * * *" # Runs every 6 hours (4 videos/day)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate-video:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and Python deps
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install openai edge-tts requests
+
+      - name: Generate video
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: python main.py
+
+      - name: Publish video to GitHub Release (gives direct MP4 URL)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: video-${{ github.run_number }}
+          name: Auto Short #${{ github.run_number }}
+          files: final.mp4
+          body_path: metadata.txt
+
+      - name: Save updated topic history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add history.txt
+          git diff --staged --quiet || git commit -m "Update topic history"
+          git push
