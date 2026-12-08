@@ -18,27 +18,68 @@ def load_history() -> list[str]:
         return [line.strip() for line in f if line.strip()]
 
 
-def generate_package(used_topics: list[str]) -> dict:
+def get_llm_client_and_model() -> tuple[OpenAI, str]:
+    api_key = os.environ["LLM_API_KEY"].strip()
+
+    if api_key.startswith("sk-or-"):
+        client = OpenAI(
+            api_key=api_key,
+            base_url="https://openrouter.ai/api/v1",
+        )
+        return client, "openrouter/free"
+
+    # Default: Groq (gsk_...)
     client = OpenAI(
-        api_key=os.environ["LLM_API_KEY"],
+        api_key=api_key,
         base_url="https://api.groq.com/openai/v1",
     )
+    # Dynamically pick an active chat model from your Groq account
+    models = [
+        m.id
+        for m in client.models.list().data
+        if "whisper" not in m.id.lower()
+        and "guard" not in m.id.lower()
+        and "tts" not in m.id.lower()
+        and "embed" not in m.id.lower()
+    ]
+    preferred = [
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3-32b",
+    ]
+    for p in preferred:
+        if p in models:
+            return client, p
+    if not models:
+        raise RuntimeError("No active text models found on your Groq account.")
+    return client, models[0]
+
+
+def generate_package(used_topics: list[str]) -> dict:
+    client, model_id = get_llm_client_and_model()
+    print(f"Using model: {model_id}")
+
     prompt = f"""
-    Create a 40-second YouTube Short script about a surprising science or history fact.
+    Create a 40-second YouTube Short script about a surprising science, space, or history fact.
     Do not repeat any of these past topics: {used_topics[-50:]}.
-    Return ONLY valid JSON with keys:
-    - "topic": short string
-    - "title": catchy YouTube Shorts title under 80 chars
+    Return ONLY valid JSON with these exact keys:
+    - "topic": short string summarizing the topic
+    - "title": catchy YouTube Shorts title under 80 characters
     - "description": short description with #shorts
-    - "narration": spoken script (around 95 words)
-    - "image_prompts": array of 6 detailed visual scene descriptions
+    - "narration": engaging spoken script (around 90 to 100 words, plain text only, no stage directions)
+    - "image_prompts": array of 6 detailed visual scene descriptions matching the script
     """
+
     resp = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=model_id,
         messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
     )
-    return json.loads(resp.choices[0].message.content)
+    raw = resp.choices[0].message.content.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`").removeprefix("json").strip()
+    return json.loads(raw)
 
 
 async def make_audio(text: str, out_mp3: str = "voice.mp3") -> None:
@@ -46,14 +87,29 @@ async def make_audio(text: str, out_mp3: str = "voice.mp3") -> None:
     await communicate.save(out_mp3)
 
 
+def get_audio_duration(mp3_path: str) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        mp3_path,
+    ]
+    out = subprocess.check_output(cmd).decode().strip()
+    return float(out)
+
+
 def download_images(prompts: list[str]) -> list[str]:
     paths = []
     for idx, p in enumerate(prompts):
         encoded = urllib.parse.quote(
-            f"{p}, vertical 9:16, cinematic lighting, high detail"
+            f"{p}, vertical 9:16, cinematic lighting, high detail, photorealistic"
         )
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true"
-        r = requests.get(url, timeout=60)
+        url = f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}?width=1080&height=1920&nologo=true&seed={idx + 100}"
+        r = requests.get(url, timeout=90)
         r.raise_for_status()
         path = f"scene_{idx}.jpg"
         with open(path, "wb") as f:
@@ -63,18 +119,20 @@ def download_images(prompts: list[str]) -> list[str]:
 
 
 def render_video(
-    image_paths: list[str], duration_per_img: float = 6.5, out_mp4: str = "final.mp4"
+    image_paths: list[str], total_duration: float, out_mp4: str = "final.mp4"
 ) -> None:
+    duration_per_img = max(total_duration / len(image_paths), 2.0)
     inputs = []
     filters = []
     concat_parts = []
     fps = 25
-    frames = int(duration_per_img * fps)
+    frames = int(duration_per_img * fps) + 2
 
     for i, img in enumerate(image_paths):
-        inputs.extend(["-loop", "1", "-t", str(duration_per_img), "-i", img])
+        inputs.extend(["-loop", "1", "-t", f"{duration_per_img:.2f}", "-i", img])
         filters.append(
-            f"[{i}:v]scale=1080:1920,zoompan=z='min(zoom+0.0015,1.15)':d={frames}:s=1080x1920:fps={fps},setsar=1[v{i}]"
+            f"[{i}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+            f"zoompan=z='min(zoom+0.0012,1.12)':d={frames}:s=1080x1920:fps={fps},setsar=1[v{i}]"
         )
         concat_parts.append(f"[v{i}]")
 
@@ -83,7 +141,11 @@ def render_video(
     has_music = os.path.exists("bg_music.mp3")
     if has_music:
         inputs.extend(["-stream_loop", "-1", "-i", "bg_music.mp3"])
-        audio_filter = f"[{voice_idx}:a]volume=1.0[va];[{voice_idx+1}:a]volume=0.12[ma];[va][ma]amix=inputs=2:duration=first[aout]"
+        audio_filter = (
+            f"[{voice_idx}:a]volume=1.0[va];"
+            f"[{voice_idx+1}:a]volume=0.12[ma];"
+            f"[va][ma]amix=inputs=2:duration=first[aout]"
+        )
         audio_map = "[aout]"
     else:
         audio_filter = ""
@@ -120,18 +182,20 @@ def render_video(
 
 def save_metadata(pkg: dict) -> None:
     with open(METADATA_FILE, "w", encoding="utf-8") as f:
-        f.write(f"**{pkg['title']}**\n\n{pkg['description']}\n")
+        f.write(f"{pkg['title']}\n\n{pkg['description']}\n")
 
 
 def main() -> None:
     history = load_history()
     pkg = generate_package(history)
-    asyncio.run(make_audio(pkg["narration"]))
-    images = download_images(pkg["image_prompts"])
-    render_video(images)
+    asyncio.run(make_audio(pkg["narration"], "voice.mp3"))
+    audio_len = get_audio_duration("voice.mp3")
+    images = download_images(pkg["image_prompts"][:6])
+    render_video(images, audio_len, "final.mp4")
     save_metadata(pkg)
     with open(HISTORY_FILE, "a", encoding="utf-8") as f:
         f.write(pkg["topic"] + "\n")
+    print("Successfully built final.mp4!")
 
 
 if __name__ == "__main__":
